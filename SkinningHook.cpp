@@ -1,14 +1,18 @@
 #include "SkinningHook.h"
+#include "SkinningDqsBytecode.h"
 
 #include "nvse/GameAPI.h"
 #include "nvse/PluginAPI.h"
 #include "nvse/SafeWrite.h"
 #include "third_party/Detours/detours.h"
 #include <d3d9.h>
-#include <cctype>
 #include <mutex>
-#include <string>
 #include <vector>
+#include <unordered_map>
+#include <array>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 
 #include <atomic>
 #include <cstdint>
@@ -20,20 +24,16 @@ namespace {
     constexpr UInt32 kNiD3DShaderConstantMapVtable = 0x010EF544;
     constexpr UInt32 kSetShaderConstantsSlot = 30;
     constexpr UInt32 kCreateVertexShaderAddress = 0x00BE0FE0;
+    constexpr UInt32 kShaderFreeCallsite = 0x00BE0B73;
+    constexpr DWORD kShaderEndToken = 0x0000FFFF;
+        using ShaderFree = void(__thiscall*)(void*);
+    CallDetour g_shaderFreeDetour;
+    ShaderFree g_originalShaderFree{};
+    bool g_shaderFreeHookInstalled = false;
+    std::mutex g_patchedShadersMutex;
+    std::unordered_map<void*, IDirect3DVertexShader9*> g_vanillaShaderHandles;
     using CreateVertexShader = void*(__thiscall*)(void*, char*, char*, char*, char*);
     CreateVertexShader g_originalCreateVertexShader = reinterpret_cast<CreateVertexShader>(kCreateVertexShaderAddress);
-    std::mutex g_shaderCaptureMutex;
-    std::vector<std::string> g_capturedShaderNames;
-
-    std::string SafeShaderFileName(const char* a_name)
-    {
-        std::string result = a_name && *a_name ? a_name : "unnamed";
-        for (char& ch : result) {
-            const auto c = static_cast<unsigned char>(ch);
-            if (!std::isalnum(c) && ch != '_' && ch != '-' && ch != '.') ch = '_';
-        }
-        return result;
-    }
 
     bool GetCaptureDirectory(char* a_path, size_t a_capacity)
     {
@@ -51,55 +51,85 @@ namespace {
         return true;
     }
 
-    void CaptureOriginalVertexShader(const char* a_name, void* a_shader)
+    bool CreateDqsReplacement(void* a_shader, const std::vector<DWORD>& a_originalCode)
     {
-        if (!a_shader) return;
-        const std::string shaderName = SafeShaderFileName(a_name);
-        {
-            std::lock_guard<std::mutex> lock(g_shaderCaptureMutex);
-            for (const auto& captured : g_capturedShaderNames) {
-                if (_stricmp(captured.c_str(), shaderName.c_str()) == 0) return;
-            }
-            g_capturedShaderNames.push_back(shaderName);
+        if (!g_shaderFreeHookInstalled || !a_shader || a_originalCode.size() < 2 || a_originalCode.back() != kShaderEndToken) return false;
+        if (a_originalCode.front() != 0xFFFE0300) {
+            _MESSAGE("[OhMyShoulder] SKIN2001 identity patch skipped: expected vs_3_0 bytecode");
+            return false;
         }
 
-        // NVGX's NiD3DVertexShader layout stores the live IDirect3DVertexShader9 at +0x34.
+        auto* shaderBytes = static_cast<UInt8*>(a_shader);
+        auto* device = *reinterpret_cast<IDirect3DDevice9**>(shaderBytes + 0x20);
+        auto** liveHandle = reinterpret_cast<IDirect3DVertexShader9**>(shaderBytes + 0x34);
+        if (!device) {
+            _MESSAGE("[OhMyShoulder] SKIN2001 identity patch skipped: device at +0x20 is null");
+            return false;
+        }
+        if (!*liveHandle) {
+            _MESSAGE("[OhMyShoulder] SKIN2001 identity patch skipped: shader handle at +0x34 is null");
+            return false;
+        }
+
+
+        static_assert(kSkinningDqsBytecodeSize % sizeof(DWORD) == 0);
+        IDirect3DVertexShader9* replacement = nullptr;
+        const HRESULT hr = device->CreateVertexShader(reinterpret_cast<const DWORD*>(kSkinningDqsBytecode), &replacement);
+        if (FAILED(hr) || !replacement) {
+            _MESSAGE("[OhMyShoulder] SKIN2001 identity replacement failed: CreateVertexShader returned 0x%08X", static_cast<UInt32>(hr));
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(g_patchedShadersMutex);
+            g_vanillaShaderHandles.emplace(a_shader, *liveHandle);
+        }
+        *liveHandle = replacement;
+        _MESSAGE("[OhMyShoulder] installed SKIN2001 DQS diagnostic shader (position delta x5 when debug ON); vanilla handle preserved");
+        return true;
+    }
+
+    void CaptureOriginalVertexShader(const char* a_name, void* a_shader)
+    {
+        if (!a_shader || !a_name || _stricmp(a_name, "SKIN2001.vso") != 0) return;
+
         auto* handle = *reinterpret_cast<IDirect3DVertexShader9**>(static_cast<UInt8*>(a_shader) + 0x34);
         if (!handle) {
-            _MESSAGE("[OhMyShoulder] vertex shader %s has no D3D9 handle", shaderName.c_str());
+            _MESSAGE("[OhMyShoulder] SKIN2001 has no D3D9 shader handle");
             return;
         }
 
         UINT byteCount = 0;
         HRESULT hr = handle->GetFunction(nullptr, &byteCount);
         if (FAILED(hr) || byteCount < sizeof(DWORD) || byteCount % sizeof(DWORD) != 0) {
-            _MESSAGE("[OhMyShoulder] could not read original vertex shader %s: GetFunction size query returned 0x%08X (%u bytes)",
-                shaderName.c_str(), static_cast<UInt32>(hr), byteCount);
+            _MESSAGE("[OhMyShoulder] could not read SKIN2001 bytecode: GetFunction size query returned 0x%08X (%u bytes)",
+                static_cast<UInt32>(hr), byteCount);
             return;
         }
 
         std::vector<DWORD> bytecode(byteCount / sizeof(DWORD));
         hr = handle->GetFunction(bytecode.data(), &byteCount);
         if (FAILED(hr)) {
-            _MESSAGE("[OhMyShoulder] could not read original vertex shader %s: GetFunction returned 0x%08X",
-                shaderName.c_str(), static_cast<UInt32>(hr));
+            _MESSAGE("[OhMyShoulder] could not read SKIN2001 bytecode: GetFunction returned 0x%08X", static_cast<UInt32>(hr));
             return;
         }
 
+        CreateDqsReplacement(a_shader, bytecode);
+
         char directory[MAX_PATH]{};
         if (!GetCaptureDirectory(directory, sizeof(directory))) {
-            _MESSAGE("[OhMyShoulder] could not create the vertex shader capture directory");
+            _MESSAGE("[OhMyShoulder] could not create the SKIN2001 capture directory");
             return;
         }
         char filePath[MAX_PATH]{};
-        if (strcpy_s(filePath, directory) != 0 || strcat_s(filePath, shaderName.c_str()) != 0 || strcat_s(filePath, ".bin") != 0) {
-            _MESSAGE("[OhMyShoulder] vertex shader capture path was too long for %s", shaderName.c_str());
+        if (strcpy_s(filePath, directory) != 0 || strcat_s(filePath, "SKIN2001.vso.bin") != 0) {
+            _MESSAGE("[OhMyShoulder] SKIN2001 capture path was too long");
             return;
         }
 
         HANDLE file = CreateFileA(filePath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) {
-            _MESSAGE("[OhMyShoulder] could not write vertex shader capture %s (error %lu)", filePath, GetLastError());
+            _MESSAGE("[OhMyShoulder] could not write SKIN2001 capture (error %lu)", GetLastError());
             return;
         }
         DWORD written = 0;
@@ -107,13 +137,26 @@ namespace {
         const BOOL writeOk = WriteFile(file, bytecode.data(), expected, &written, nullptr);
         CloseHandle(file);
         if (!writeOk || written != expected) {
-            _MESSAGE("[OhMyShoulder] incomplete vertex shader capture %s (%lu/%lu bytes)", filePath, written, expected);
+            _MESSAGE("[OhMyShoulder] incomplete SKIN2001 capture (%lu/%lu bytes)", written, expected);
             return;
         }
 
-        const DWORD version = bytecode.front();
-        _MESSAGE("[OhMyShoulder] captured original vertex shader %s: vs_%u_%u, %u bytes -> %s",
-            shaderName.c_str(), (version >> 8) & 0xFF, version & 0xFF, expected, filePath);
+        _MESSAGE("[OhMyShoulder] captured original SKIN2001.vso: vs_3_0, %u bytes -> %s", expected, filePath);
+    }
+
+    void __fastcall FreeVertexShaderHook(void* a_shader, void*)
+    {
+        IDirect3DVertexShader9* vanilla = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_patchedShadersMutex);
+            const auto it = g_vanillaShaderHandles.find(a_shader);
+            if (it != g_vanillaShaderHandles.end()) {
+                vanilla = it->second;
+                g_vanillaShaderHandles.erase(it);
+            }
+        }
+        if (g_originalShaderFree) g_originalShaderFree(a_shader);
+        if (vanilla) vanilla->Release();
     }
 
     void* __fastcall CreateVertexShaderHook(void* a_this, void*, char* a_fileName, char* a_arg2, char* a_shaderType, char* a_shaderName)
@@ -142,6 +185,163 @@ namespace {
     std::atomic<UInt32> g_loggedTransformCalls[3]{};
     std::atomic<UInt32> g_loggedSkinnedCalls{};
 
+    struct Quaternion { float w, x, y, z; };
+    struct DQConstant { float real[4]; float dual[4]; float meta[4]; };
+    constexpr UInt32 kVanillaPaletteRegister = 44;
+    constexpr UInt32 kVanillaPaletteBones = 18;
+    constexpr UInt32 kDqFirstRegister = 100;
+    constexpr UInt32 kDqMaxBones = (256 - kDqFirstRegister) / 3;
+
+    Quaternion RotationQuaternion(const float* m)
+    {
+        Quaternion q{};
+        const float trace = m[0] + m[5] + m[10];
+        if (trace > 0.0f) {
+            const float s = std::sqrt(trace + 1.0f) * 2.0f;
+            q = { 0.25f * s, (m[9] - m[6]) / s, (m[2] - m[8]) / s, (m[4] - m[1]) / s };
+        } else if (m[0] >= m[5] && m[0] >= m[10]) {
+            const float s = std::sqrt((std::max)(0.0f, 1.0f + m[0] - m[5] - m[10])) * 2.0f;
+            q = { (m[9] - m[6]) / s, 0.25f * s, (m[1] + m[4]) / s, (m[2] + m[8]) / s };
+        } else if (m[5] >= m[10]) {
+            const float s = std::sqrt((std::max)(0.0f, 1.0f + m[5] - m[0] - m[10])) * 2.0f;
+            q = { (m[2] - m[8]) / s, (m[1] + m[4]) / s, 0.25f * s, (m[6] + m[9]) / s };
+        } else {
+            const float s = std::sqrt((std::max)(0.0f, 1.0f + m[10] - m[0] - m[5])) * 2.0f;
+            q = { (m[4] - m[1]) / s, (m[2] + m[8]) / s, (m[6] + m[9]) / s, 0.25f * s };
+        }
+        const float inv = 1.0f / std::sqrt(q.w*q.w + q.x*q.x + q.y*q.y + q.z*q.z);
+        q.w *= inv; q.x *= inv; q.y *= inv; q.z *= inv;
+        return q;
+    }
+
+    std::atomic<UInt32> g_loggedDqUploads{};
+    std::atomic<bool> g_loggedDebugConstant{};
+    bool g_dqsDebugColor = false;
+    bool g_debugKeyWasDown = false;
+    std::atomic<bool> g_loggedDebugKeyPoll{};
+    constexpr UInt32 kDebugKeyScanCode = 0x2B; // DirectInput backslash/pipe key above Enter
+
+    bool ContainsNoCase(const char* text, const char* needle)
+    {
+        if (!text || !needle || !*needle) return false;
+        const size_t length = std::strlen(needle);
+        for (const char* p = text; *p; ++p) if (_strnicmp(p, needle, length) == 0) return true;
+        return false;
+    }
+
+    bool IsTargetUpperArm(const char* name)
+    {
+        return ContainsNoCase(name, "L UpperArm") || ContainsNoCase(name, "R UpperArm") ||
+            ContainsNoCase(name, "UpperArm.L") || ContainsNoCase(name, "UpperArm.R") ||
+            ContainsNoCase(name, "L_UpperArm") || ContainsNoCase(name, "R_UpperArm");
+    }
+
+    void UploadDqPalette(void* a_shaderProgram, void* a_geometry, const void* a_skin)
+    {
+        if (!a_shaderProgram) return;
+        const auto* program = static_cast<const UInt8*>(a_shaderProgram);
+        const char* name = *reinterpret_cast<const char* const*>(program + 0x0C);
+        if (!name || _stricmp(name, "SKIN2001.vso") != 0) return;
+        auto* device = *reinterpret_cast<IDirect3DDevice9* const*>(program + 0x20);
+        const UInt32 count = kVanillaPaletteBones;
+        if (!device) {
+            _MESSAGE("[OhMyShoulder] DQ palette read skipped: shader device is null");
+            return;
+        }
+        std::array<float, kVanillaPaletteBones * 12> palette{};
+        const HRESULT readHr = device->GetVertexShaderConstantF(kVanillaPaletteRegister, palette.data(), kVanillaPaletteBones * 3);
+        if (FAILED(readHr)) {
+            _MESSAGE("[OhMyShoulder] DQ palette read failed: GetVertexShaderConstantF returned 0x%08X", static_cast<UInt32>(readHr));
+            return;
+        }
+        std::array<DQConstant, kDqMaxBones> constants{};
+        UInt32 validBones = 0;
+        UInt32 targetArmBones = 0;
+        const auto* skinBytes = static_cast<const UInt8*>(a_skin);
+        const UInt32 skinBoneCount = skinBytes ? *reinterpret_cast<const UInt32*>(skinBytes + 0x1C) : 0;
+        auto** boneObjects = skinBytes ? *reinterpret_cast<void***>(const_cast<UInt8*>(skinBytes) + 0x14) : nullptr;
+        const auto* skinMatrices = skinBytes ? *reinterpret_cast<const float* const*>(skinBytes + 0x28) : nullptr;
+        for (UInt32 i = 0; i < count; ++i) {
+            const float* m = palette.data() + i * 12;
+            const float l0 = std::sqrt(m[0]*m[0] + m[1]*m[1] + m[2]*m[2]);
+            const float l1 = std::sqrt(m[4]*m[4] + m[5]*m[5] + m[6]*m[6]);
+            const float l2 = std::sqrt(m[8]*m[8] + m[9]*m[9] + m[10]*m[10]);
+            const float scale = (l0 + l1 + l2) / 3.0f;
+            const float determinant = m[0]*(m[5]*m[10]-m[6]*m[9]) - m[1]*(m[4]*m[10]-m[6]*m[8]) + m[2]*(m[4]*m[9]-m[5]*m[8]);
+            const float tolerance = scale * scale * 1e-4f;
+            const bool valid = std::isfinite(scale) && scale > 1e-6f && std::fabs(l0-scale) <= scale*1e-4f && std::fabs(l1-scale) <= scale*1e-4f && std::fabs(l2-scale) <= scale*1e-4f && std::fabs(m[0]*m[4]+m[1]*m[5]+m[2]*m[6]) <= tolerance && std::fabs(m[0]*m[8]+m[1]*m[9]+m[2]*m[10]) <= tolerance && std::fabs(m[4]*m[8]+m[5]*m[9]+m[6]*m[10]) <= tolerance && determinant > 0.0f;
+            float normalized[12];
+            for (int j = 0; j < 12; ++j) normalized[j] = m[j] / (scale > 1e-6f ? scale : 1.0f);
+            const Quaternion q = valid ? RotationQuaternion(normalized) : Quaternion{1.0f, 0.0f, 0.0f, 0.0f};
+            const float tx = valid ? m[3] : 0.0f, ty = valid ? m[7] : 0.0f, tz = valid ? m[11] : 0.0f;
+            constants[i].real[0] = q.w; constants[i].real[1] = q.x; constants[i].real[2] = q.y; constants[i].real[3] = q.z;
+            constants[i].dual[0] = -0.5f * (tx*q.x + ty*q.y + tz*q.z);
+            constants[i].dual[1] =  0.5f * (tx*q.w + ty*q.z - tz*q.y);
+            constants[i].dual[2] =  0.5f * (-tx*q.z + ty*q.w + tz*q.x);
+            constants[i].dual[3] =  0.5f * (tx*q.y - ty*q.x + tz*q.w);
+            constants[i].meta[0] = valid ? scale : 0.0f;
+            constants[i].meta[1] = valid ? 1.0f : 0.0f;
+            bool targetArm = false;
+            if (skinMatrices && boneObjects) {
+                for (UInt32 b = 0; b < skinBoneCount; ++b) {
+                    const float* candidate = skinMatrices + b * 12;
+                    bool same = true;
+                    for (int j = 0; j < 12; ++j) if (std::fabs(candidate[j] - m[j]) > 0.05f) { same = false; break; }
+                    if (same) {
+                        const char* boneName = boneObjects[b] ? *reinterpret_cast<const char* const*>(static_cast<const UInt8*>(boneObjects[b]) + 0x08) : nullptr;
+                        targetArm = IsTargetUpperArm(boneName);
+                        break;
+                    }
+                }
+            }
+            constants[i].meta[2] = valid && targetArm ? 1.0f : 0.0f;
+            if (targetArm) ++targetArmBones;
+            if (valid) ++validBones;
+        }
+        if (!g_loggedDebugKeyPoll.exchange(true, std::memory_order_relaxed)) {
+            _MESSAGE("[OhMyShoulder] DQS debug key poll armed: physical scan code %02X", kDebugKeyScanCode);
+        }
+        const UINT mappedDebugKey = MapVirtualKeyA(kDebugKeyScanCode, MAPVK_VSC_TO_VK_EX);
+        SHORT debugKeyState = GetAsyncKeyState(VK_OEM_5);
+        if (mappedDebugKey) debugKeyState = static_cast<SHORT>(debugKeyState | GetAsyncKeyState(static_cast<int>(mappedDebugKey)));
+        const bool debugKeyDown = (debugKeyState & 0x8000) != 0;
+        if (debugKeyDown && !g_debugKeyWasDown) {
+            g_dqsDebugColor = !g_dqsDebugColor;
+            _MESSAGE("[OhMyShoulder] DQS vertex delta colors %s (press backslash/pipe to toggle)", g_dqsDebugColor ? "ON" : "OFF");
+        }
+        g_debugKeyWasDown = debugKeyDown;
+        const float disabled[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        const float enabled[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+        const float debug[4] = { g_dqsDebugColor ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
+        HRESULT hr = device->SetVertexShaderConstantF(98, disabled, 1);
+        if (SUCCEEDED(hr)) hr = device->SetVertexShaderConstantF(kDqFirstRegister, constants[0].real, count * 3);
+        if (SUCCEEDED(hr)) hr = device->SetVertexShaderConstantF(99, debug, 1);
+        if (SUCCEEDED(hr) && g_dqsDebugColor && !g_loggedDebugConstant.exchange(true, std::memory_order_relaxed)) {
+            float debugReadback[4]{};
+            const HRESULT debugReadHr = device->GetVertexShaderConstantF(99, debugReadback, 1);
+            _MESSAGE("[OhMyShoulder] DQS debug constant upload %s: c99.x=%.1f", SUCCEEDED(debugReadHr) ? "confirmed" : "readback failed", debugReadback[0]);
+        }
+        if (SUCCEEDED(hr)) hr = device->SetVertexShaderConstantF(98, enabled, 1);
+        if (FAILED(hr)) {
+            _MESSAGE("[OhMyShoulder] DQ palette upload failed: SetVertexShaderConstantF returned 0x%08X", static_cast<UInt32>(hr));
+        } else {
+            const UInt32 seen = g_loggedDqUploads.fetch_add(1, std::memory_order_relaxed);
+            if (seen < 8) {
+                auto* liveHandle = *reinterpret_cast<IDirect3DVertexShader9**>(static_cast<UInt8*>(a_shaderProgram) + 0x34);
+                IDirect3DVertexShader9* boundHandle = nullptr;
+                const HRESULT boundHr = device->GetVertexShader(&boundHandle);
+                const bool replacementBound = SUCCEEDED(boundHr) && boundHandle == liveHandle;
+                const char* geometryName = a_geometry ? *reinterpret_cast<const char* const*>(static_cast<UInt8*>(a_geometry) + 0x08) : nullptr;
+                _MESSAGE("[OhMyShoulder] DQ upload #%u: geometry=%08X name=%s shader=%08X live=%08X bound=%08X replacementBound=%u bones=%u valid=%u rejected=%u targetUpperArm=%u",
+                    seen + 1, static_cast<UInt32>(reinterpret_cast<std::uintptr_t>(a_geometry)), geometryName ? geometryName : "<unnamed>",
+                    static_cast<UInt32>(reinterpret_cast<std::uintptr_t>(a_shaderProgram)),
+                    static_cast<UInt32>(reinterpret_cast<std::uintptr_t>(liveHandle)),
+                    static_cast<UInt32>(reinterpret_cast<std::uintptr_t>(boundHandle)), replacementBound ? 1 : 0,
+                    count, validBones, count - validBones, targetArmBones);
+                if (boundHandle) boundHandle->Release();
+            }
+        }
+    }
     UInt32 __fastcall SetShaderConstantsHook(
         void* a_this,
         void*,
@@ -159,19 +359,22 @@ namespace {
     {
         if (a_skin) {
             const auto seen = g_loggedSkinnedCalls.fetch_add(1, std::memory_order_relaxed);
-            if (seen < 8) {
-                _MESSAGE("[OhMyShoulder] skinned SetShaderConstants #%u: geometry=%08X skin=%08X partition=%08X pass=%u",
-                    seen + 1,
-                    static_cast<UInt32>(reinterpret_cast<std::uintptr_t>(a_geometry)),
+            if (seen < 32) {
+                const char* geometryName = a_geometry ? *reinterpret_cast<const char* const*>(static_cast<UInt8*>(a_geometry) + 0x08) : nullptr;
+                const char* shaderName = a_shaderProgram ? *reinterpret_cast<const char* const*>(static_cast<UInt8*>(a_shaderProgram) + 0x0C) : nullptr;
+                _MESSAGE("[OhMyShoulder] skinned draw #%u: geometry=%08X name=%s shader=%s skin=%08X partition=%08X pass=%u",
+                    seen + 1, static_cast<UInt32>(reinterpret_cast<std::uintptr_t>(a_geometry)),
+                    geometryName ? geometryName : "<unnamed>", shaderName ? shaderName : "<unnamed>",
                     static_cast<UInt32>(reinterpret_cast<std::uintptr_t>(a_skin)),
-                    static_cast<UInt32>(reinterpret_cast<std::uintptr_t>(a_partition)),
-                    a_pass);
+                    static_cast<UInt32>(reinterpret_cast<std::uintptr_t>(a_partition)), a_pass);
             }
         }
 
-        return g_originalSetShaderConstants(
+        const UInt32 result = g_originalSetShaderConstants(
             a_this, a_shaderProgram, a_geometry, a_skin, a_partition, a_bufferData,
             a_properties, a_effects, a_world, a_worldBound, a_pass, a_global);
+        if (a_skin) UploadDqPalette(a_shaderProgram, a_geometry, a_skin);
+        return result;
     }
 
     void LogSetupCall(const char* a_method, UInt32 a_slot, void* a_geometry, const void* a_skin, const void* a_partition)
@@ -262,6 +465,17 @@ void InstallVertexShaderCaptureHook()
         return;
     }
 
+    if (*reinterpret_cast<const UInt8*>(kShaderFreeCallsite) != 0xE8) {
+        _MESSAGE("[OhMyShoulder] SKIN2001 replacement skipped: shader free callsite %08X is not a call", kShaderFreeCallsite);
+        return;
+    }
+    g_shaderFreeDetour.WriteRelCall(kShaderFreeCallsite, reinterpret_cast<UInt32>(&FreeVertexShaderHook));
+    g_originalShaderFree = reinterpret_cast<ShaderFree>(g_shaderFreeDetour.GetOverwrittenAddr());
+    if (!g_originalShaderFree) {
+        _MESSAGE("[OhMyShoulder] SKIN2001 replacement skipped: could not chain the vanilla shader free path");
+        return;
+    }
+    g_shaderFreeHookInstalled = true;
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
     const LONG attachResult = DetourAttach(reinterpret_cast<PVOID*>(&g_originalCreateVertexShader),
