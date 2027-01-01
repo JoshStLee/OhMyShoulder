@@ -91,45 +91,48 @@ namespace {
 
     void CaptureOriginalVertexShader(const char* a_name, void* a_shader)
     {
-        if (!a_shader || !a_name || _stricmp(a_name, "SKIN2001.vso") != 0) return;
+        if (!a_shader || !a_name) return;
+        const bool patchTarget = _stricmp(a_name, "SKIN2001.vso") == 0;
+        const bool shoulderTarget = _stricmp(a_name, "SLS2013.vso") == 0;
+        if (!patchTarget && !shoulderTarget) return;
 
         auto* handle = *reinterpret_cast<IDirect3DVertexShader9**>(static_cast<UInt8*>(a_shader) + 0x34);
         if (!handle) {
-            _MESSAGE("[OhMyShoulder] SKIN2001 has no D3D9 shader handle");
+            _MESSAGE("[OhMyShoulder] target shader %s has no D3D9 shader handle");
             return;
         }
 
         UINT byteCount = 0;
         HRESULT hr = handle->GetFunction(nullptr, &byteCount);
         if (FAILED(hr) || byteCount < sizeof(DWORD) || byteCount % sizeof(DWORD) != 0) {
-            _MESSAGE("[OhMyShoulder] could not read SKIN2001 bytecode: GetFunction size query returned 0x%08X (%u bytes)",
-                static_cast<UInt32>(hr), byteCount);
+            _MESSAGE("[OhMyShoulder] could not read %s bytecode: GetFunction size query returned 0x%08X (%u bytes)",
+                a_name, static_cast<UInt32>(hr), byteCount);
             return;
         }
 
         std::vector<DWORD> bytecode(byteCount / sizeof(DWORD));
         hr = handle->GetFunction(bytecode.data(), &byteCount);
         if (FAILED(hr)) {
-            _MESSAGE("[OhMyShoulder] could not read SKIN2001 bytecode: GetFunction returned 0x%08X", static_cast<UInt32>(hr));
+            _MESSAGE("[OhMyShoulder] could not read %s bytecode: GetFunction returned 0x%08X", a_name, static_cast<UInt32>(hr));
             return;
         }
 
-        CreateDqsReplacement(a_shader, bytecode);
+        if (patchTarget) CreateDqsReplacement(a_shader, bytecode);
 
         char directory[MAX_PATH]{};
         if (!GetCaptureDirectory(directory, sizeof(directory))) {
-            _MESSAGE("[OhMyShoulder] could not create the SKIN2001 capture directory");
+            _MESSAGE("[OhMyShoulder] could not create the shader capture directory");
             return;
         }
         char filePath[MAX_PATH]{};
-        if (strcpy_s(filePath, directory) != 0 || strcat_s(filePath, "SKIN2001.vso.bin") != 0) {
-            _MESSAGE("[OhMyShoulder] SKIN2001 capture path was too long");
+        if (strcpy_s(filePath, directory) != 0 || strcat_s(filePath, a_name) != 0 || strcat_s(filePath, ".bin") != 0) {
+            _MESSAGE("[OhMyShoulder] shader capture path was too long");
             return;
         }
 
         HANDLE file = CreateFileA(filePath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) {
-            _MESSAGE("[OhMyShoulder] could not write SKIN2001 capture (error %lu)", GetLastError());
+            _MESSAGE("[OhMyShoulder] could not write shader capture (error %lu)", GetLastError());
             return;
         }
         DWORD written = 0;
@@ -137,11 +140,11 @@ namespace {
         const BOOL writeOk = WriteFile(file, bytecode.data(), expected, &written, nullptr);
         CloseHandle(file);
         if (!writeOk || written != expected) {
-            _MESSAGE("[OhMyShoulder] incomplete SKIN2001 capture (%lu/%lu bytes)", written, expected);
+            _MESSAGE("[OhMyShoulder] incomplete shader capture (%lu/%lu bytes)", written, expected);
             return;
         }
 
-        _MESSAGE("[OhMyShoulder] captured original SKIN2001.vso: vs_3_0, %u bytes -> %s", expected, filePath);
+        _MESSAGE("[OhMyShoulder] captured original %s: %u bytes -> %s", a_name, expected, filePath);
     }
 
     void __fastcall FreeVertexShaderHook(void* a_shader, void*)
@@ -216,10 +219,13 @@ namespace {
 
     std::atomic<UInt32> g_loggedDqUploads{};
     std::atomic<bool> g_loggedDebugConstant{};
+    bool g_dqsEnabled = true;
     bool g_dqsDebugColor = false;
+    bool g_dqsKeyWasDown = false;
     bool g_debugKeyWasDown = false;
     std::atomic<bool> g_loggedDebugKeyPoll{};
-    constexpr UInt32 kDebugKeyScanCode = 0x2B; // DirectInput backslash/pipe key above Enter
+    constexpr UInt32 kDqsToggleScanCode = 0x2B; // backslash/pipe
+    constexpr UInt32 kDebugToggleScanCode = 0x44; // F10
 
     bool ContainsNoCase(const char* text, const char* needle)
     {
@@ -299,29 +305,34 @@ namespace {
             if (valid) ++validBones;
         }
         if (!g_loggedDebugKeyPoll.exchange(true, std::memory_order_relaxed)) {
-            _MESSAGE("[OhMyShoulder] DQS debug key poll armed: physical scan code %02X", kDebugKeyScanCode);
+            _MESSAGE("[OhMyShoulder] DQS A/B toggle armed: backslash scan 2B; debug visualization F10 scan 44");
         }
-        const UINT mappedDebugKey = MapVirtualKeyA(kDebugKeyScanCode, MAPVK_VSC_TO_VK_EX);
-        SHORT debugKeyState = GetAsyncKeyState(VK_OEM_5);
-        if (mappedDebugKey) debugKeyState = static_cast<SHORT>(debugKeyState | GetAsyncKeyState(static_cast<int>(mappedDebugKey)));
-        const bool debugKeyDown = (debugKeyState & 0x8000) != 0;
+        const UINT dqsVk = MapVirtualKeyA(kDqsToggleScanCode, MAPVK_VSC_TO_VK_EX);
+        SHORT dqsState = GetAsyncKeyState(VK_OEM_5);
+        if (dqsVk) dqsState = static_cast<SHORT>(dqsState | GetAsyncKeyState(static_cast<int>(dqsVk)));
+        const bool dqsKeyDown = (dqsState & 0x8000) != 0;
+        if (dqsKeyDown && !g_dqsKeyWasDown) {
+            g_dqsEnabled = !g_dqsEnabled;
+            _MESSAGE("[OhMyShoulder] DQS blend %s", g_dqsEnabled ? "ON" : "OFF");
+        }
+        g_dqsKeyWasDown = dqsKeyDown;
+        const UINT debugVk = MapVirtualKeyA(kDebugToggleScanCode, MAPVK_VSC_TO_VK_EX);
+        const bool debugKeyDown = debugVk && (GetAsyncKeyState(static_cast<int>(debugVk)) & 0x8000) != 0;
         if (debugKeyDown && !g_debugKeyWasDown) {
             g_dqsDebugColor = !g_dqsDebugColor;
-            _MESSAGE("[OhMyShoulder] DQS vertex delta colors %s (press backslash/pipe to toggle)", g_dqsDebugColor ? "ON" : "OFF");
+            _MESSAGE("[OhMyShoulder] DQS displacement diagnostic %s (F10)", g_dqsDebugColor ? "ON" : "OFF");
         }
         g_debugKeyWasDown = debugKeyDown;
-        const float disabled[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        const float enabled[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
-        const float debug[4] = { g_dqsDebugColor ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
-        HRESULT hr = device->SetVertexShaderConstantF(98, disabled, 1);
+        const float dqsBlend[4] = { g_dqsEnabled ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
+        HRESULT hr = device->SetVertexShaderConstantF(98, dqsBlend, 1);
         if (SUCCEEDED(hr)) hr = device->SetVertexShaderConstantF(kDqFirstRegister, constants[0].real, count * 3);
+        const float debug[4] = { g_dqsDebugColor ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
         if (SUCCEEDED(hr)) hr = device->SetVertexShaderConstantF(99, debug, 1);
         if (SUCCEEDED(hr) && g_dqsDebugColor && !g_loggedDebugConstant.exchange(true, std::memory_order_relaxed)) {
             float debugReadback[4]{};
             const HRESULT debugReadHr = device->GetVertexShaderConstantF(99, debugReadback, 1);
-            _MESSAGE("[OhMyShoulder] DQS debug constant upload %s: c99.x=%.1f", SUCCEEDED(debugReadHr) ? "confirmed" : "readback failed", debugReadback[0]);
+            _MESSAGE("[OhMyShoulder] debug constant %s c99.x=%.1f", SUCCEEDED(debugReadHr) ? "confirmed" : "readback failed", debugReadback[0]);
         }
-        if (SUCCEEDED(hr)) hr = device->SetVertexShaderConstantF(98, enabled, 1);
         if (FAILED(hr)) {
             _MESSAGE("[OhMyShoulder] DQ palette upload failed: SetVertexShaderConstantF returned 0x%08X", static_cast<UInt32>(hr));
         } else {
