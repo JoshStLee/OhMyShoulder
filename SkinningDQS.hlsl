@@ -7,7 +7,6 @@ float4 FogColor : register(c15);
 float4 EyePosition : register(c16);
 float4 Bones[54] : register(c44);
 float4 DqsBlend : register(c98);
-float4 DebugMode : register(c99);
 float4 DqPalette[156] : register(c100);
 
 struct VSInput {
@@ -90,17 +89,14 @@ VSOutput main(VSInput i) {
     float3 lbs=LbsPosition(i.position.xyz,row,w);
     bool dqsValid;
     float3 dqs=DqsPosition(i.position.xyz,bi,w,dqsValid);
-    float armStrength=dot(w,float4(BoneMeta(bi.x).z,BoneMeta(bi.y).z,BoneMeta(bi.z).z,BoneMeta(bi.w).z));
-    float alpha=dqsValid ? saturate(DqsBlend.x*armStrength) : 0.0;
+    float alpha=dqsValid ? saturate(DqsBlend.x) : 0.0;
     float3 skinned=lerp(lbs,dqs,alpha);
-    if (DebugMode.x>0.5 && alpha>0.0) skinned=lbs+(dqs-lbs)*alpha*5.0;
     float4 hp=float4(skinned,1);
     o.position=float4(dot(ModelViewProj[0],hp),dot(ModelViewProj[1],hp),dot(ModelViewProj[2],hp),dot(ModelViewProj[3],hp));
     o.tangent=LbsDirection(i.tangent.xyz,row,w);
     o.binormal=LbsDirection(i.binormal.xyz,row,w);
     o.normal=LbsDirection(i.normal.xyz,row,w);
-    float difference=length(dqs-lbs);
-    o.color=DebugMode.x>0.5 ? (dqsValid ? float4(0.2+0.8*saturate(difference*2.0),0,0,1) : float4(0,0,1,1)) : saturate(i.color);
+    o.color=saturate(i.color);
     o.fog.xyz=FogColor.xyz;
     float z=o.position.z;
     float depth=length(float3(o.position.xy,o.position.w-o.position.z));

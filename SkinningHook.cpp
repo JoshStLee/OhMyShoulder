@@ -85,7 +85,8 @@ namespace {
             g_vanillaShaderHandles.emplace(a_shader, *liveHandle);
         }
         *liveHandle = replacement;
-        _MESSAGE("[OhMyShoulder] installed SKIN2001 DQS diagnostic shader (position delta x5 when debug ON); vanilla handle preserved");
+        _MESSAGE("[OhMyShoulder] installed SKIN2001 DQS shader; vanilla handle preserved");
+        _MESSAGE("[OhMyShoulder] DQS bytecode size %u", static_cast<UInt32>(kSkinningDqsBytecodeSize));
         return true;
     }
 
@@ -93,7 +94,7 @@ namespace {
     {
         if (!a_shader || !a_name) return;
         const bool patchTarget = _stricmp(a_name, "SKIN2001.vso") == 0;
-        const bool shoulderTarget = _stricmp(a_name, "SLS2013.vso") == 0;
+        const bool shoulderTarget = _stricmp(a_name, "SLS2017.vso") == 0;
         if (!patchTarget && !shoulderTarget) return;
 
         auto* handle = *reinterpret_cast<IDirect3DVertexShader9**>(static_cast<UInt8*>(a_shader) + 0x34);
@@ -218,31 +219,11 @@ namespace {
     }
 
     std::atomic<UInt32> g_loggedDqUploads{};
-    std::atomic<bool> g_loggedDebugConstant{};
     bool g_dqsEnabled = true;
-    bool g_dqsDebugColor = false;
     bool g_dqsKeyWasDown = false;
-    bool g_debugKeyWasDown = false;
-    std::atomic<bool> g_loggedDebugKeyPoll{};
     constexpr UInt32 kDqsToggleScanCode = 0x2B; // backslash/pipe
-    constexpr UInt32 kDebugToggleScanCode = 0x44; // F10
 
-    bool ContainsNoCase(const char* text, const char* needle)
-    {
-        if (!text || !needle || !*needle) return false;
-        const size_t length = std::strlen(needle);
-        for (const char* p = text; *p; ++p) if (_strnicmp(p, needle, length) == 0) return true;
-        return false;
-    }
-
-    bool IsTargetUpperArm(const char* name)
-    {
-        return ContainsNoCase(name, "L UpperArm") || ContainsNoCase(name, "R UpperArm") ||
-            ContainsNoCase(name, "UpperArm.L") || ContainsNoCase(name, "UpperArm.R") ||
-            ContainsNoCase(name, "L_UpperArm") || ContainsNoCase(name, "R_UpperArm");
-    }
-
-    void UploadDqPalette(void* a_shaderProgram, void* a_geometry, const void* a_skin)
+    void UploadDqPalette(void* a_shaderProgram, void* a_geometry)
     {
         if (!a_shaderProgram) return;
         const auto* program = static_cast<const UInt8*>(a_shaderProgram);
@@ -262,11 +243,6 @@ namespace {
         }
         std::array<DQConstant, kDqMaxBones> constants{};
         UInt32 validBones = 0;
-        UInt32 targetArmBones = 0;
-        const auto* skinBytes = static_cast<const UInt8*>(a_skin);
-        const UInt32 skinBoneCount = skinBytes ? *reinterpret_cast<const UInt32*>(skinBytes + 0x1C) : 0;
-        auto** boneObjects = skinBytes ? *reinterpret_cast<void***>(const_cast<UInt8*>(skinBytes) + 0x14) : nullptr;
-        const auto* skinMatrices = skinBytes ? *reinterpret_cast<const float* const*>(skinBytes + 0x28) : nullptr;
         for (UInt32 i = 0; i < count; ++i) {
             const float* m = palette.data() + i * 12;
             const float l0 = std::sqrt(m[0]*m[0] + m[1]*m[1] + m[2]*m[2]);
@@ -287,25 +263,8 @@ namespace {
             constants[i].dual[3] =  0.5f * (tx*q.y - ty*q.x + tz*q.w);
             constants[i].meta[0] = valid ? scale : 0.0f;
             constants[i].meta[1] = valid ? 1.0f : 0.0f;
-            bool targetArm = false;
-            if (skinMatrices && boneObjects) {
-                for (UInt32 b = 0; b < skinBoneCount; ++b) {
-                    const float* candidate = skinMatrices + b * 12;
-                    bool same = true;
-                    for (int j = 0; j < 12; ++j) if (std::fabs(candidate[j] - m[j]) > 0.05f) { same = false; break; }
-                    if (same) {
-                        const char* boneName = boneObjects[b] ? *reinterpret_cast<const char* const*>(static_cast<const UInt8*>(boneObjects[b]) + 0x08) : nullptr;
-                        targetArm = IsTargetUpperArm(boneName);
-                        break;
-                    }
-                }
-            }
-            constants[i].meta[2] = valid && targetArm ? 1.0f : 0.0f;
-            if (targetArm) ++targetArmBones;
+            constants[i].meta[2] = valid ? 1.0f : 0.0f;
             if (valid) ++validBones;
-        }
-        if (!g_loggedDebugKeyPoll.exchange(true, std::memory_order_relaxed)) {
-            _MESSAGE("[OhMyShoulder] DQS A/B toggle armed: backslash scan 2B; debug visualization F10 scan 44");
         }
         const UINT dqsVk = MapVirtualKeyA(kDqsToggleScanCode, MAPVK_VSC_TO_VK_EX);
         SHORT dqsState = GetAsyncKeyState(VK_OEM_5);
@@ -316,23 +275,9 @@ namespace {
             _MESSAGE("[OhMyShoulder] DQS blend %s", g_dqsEnabled ? "ON" : "OFF");
         }
         g_dqsKeyWasDown = dqsKeyDown;
-        const UINT debugVk = MapVirtualKeyA(kDebugToggleScanCode, MAPVK_VSC_TO_VK_EX);
-        const bool debugKeyDown = debugVk && (GetAsyncKeyState(static_cast<int>(debugVk)) & 0x8000) != 0;
-        if (debugKeyDown && !g_debugKeyWasDown) {
-            g_dqsDebugColor = !g_dqsDebugColor;
-            _MESSAGE("[OhMyShoulder] DQS displacement diagnostic %s (F10)", g_dqsDebugColor ? "ON" : "OFF");
-        }
-        g_debugKeyWasDown = debugKeyDown;
         const float dqsBlend[4] = { g_dqsEnabled ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
         HRESULT hr = device->SetVertexShaderConstantF(98, dqsBlend, 1);
         if (SUCCEEDED(hr)) hr = device->SetVertexShaderConstantF(kDqFirstRegister, constants[0].real, count * 3);
-        const float debug[4] = { g_dqsDebugColor ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f };
-        if (SUCCEEDED(hr)) hr = device->SetVertexShaderConstantF(99, debug, 1);
-        if (SUCCEEDED(hr) && g_dqsDebugColor && !g_loggedDebugConstant.exchange(true, std::memory_order_relaxed)) {
-            float debugReadback[4]{};
-            const HRESULT debugReadHr = device->GetVertexShaderConstantF(99, debugReadback, 1);
-            _MESSAGE("[OhMyShoulder] debug constant %s c99.x=%.1f", SUCCEEDED(debugReadHr) ? "confirmed" : "readback failed", debugReadback[0]);
-        }
         if (FAILED(hr)) {
             _MESSAGE("[OhMyShoulder] DQ palette upload failed: SetVertexShaderConstantF returned 0x%08X", static_cast<UInt32>(hr));
         } else {
@@ -343,12 +288,12 @@ namespace {
                 const HRESULT boundHr = device->GetVertexShader(&boundHandle);
                 const bool replacementBound = SUCCEEDED(boundHr) && boundHandle == liveHandle;
                 const char* geometryName = a_geometry ? *reinterpret_cast<const char* const*>(static_cast<UInt8*>(a_geometry) + 0x08) : nullptr;
-                _MESSAGE("[OhMyShoulder] DQ upload #%u: geometry=%08X name=%s shader=%08X live=%08X bound=%08X replacementBound=%u bones=%u valid=%u rejected=%u targetUpperArm=%u",
+                _MESSAGE("[OhMyShoulder] DQ upload #%u: geometry=%08X name=%s shader=%08X live=%08X bound=%08X replacementBound=%u bones=%u valid=%u rejected=%u",
                     seen + 1, static_cast<UInt32>(reinterpret_cast<std::uintptr_t>(a_geometry)), geometryName ? geometryName : "<unnamed>",
                     static_cast<UInt32>(reinterpret_cast<std::uintptr_t>(a_shaderProgram)),
                     static_cast<UInt32>(reinterpret_cast<std::uintptr_t>(liveHandle)),
                     static_cast<UInt32>(reinterpret_cast<std::uintptr_t>(boundHandle)), replacementBound ? 1 : 0,
-                    count, validBones, count - validBones, targetArmBones);
+                    count, validBones, count - validBones);
                 if (boundHandle) boundHandle->Release();
             }
         }
@@ -384,7 +329,7 @@ namespace {
         const UInt32 result = g_originalSetShaderConstants(
             a_this, a_shaderProgram, a_geometry, a_skin, a_partition, a_bufferData,
             a_properties, a_effects, a_world, a_worldBound, a_pass, a_global);
-        if (a_skin) UploadDqPalette(a_shaderProgram, a_geometry, a_skin);
+        if (a_skin) UploadDqPalette(a_shaderProgram, a_geometry);
         return result;
     }
 
