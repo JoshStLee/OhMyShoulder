@@ -145,9 +145,8 @@
     </Link>
     <PostBuildEvent>
       <Message>Installing DLL...</Message>
-      <Command>if exist "$(FalloutNVPath)\Data\NVSE\Plugins" (
- copy "$(TargetPath)" "$(FalloutNVPath)\Data\NVSE\Plugins\$(TargetFileName)"
-)</Command>
+      <Command>if not exist "E:\Games\MO2 FNV\mods\OhMyShoulder - Body Deformation mod\nvse\plugins" mkdir "E:\Games\MO2 FNV\mods\OhMyShoulder - Body Deformation mod\nvse\plugins"
+copy /Y "$(TargetPath)" "E:\Games\MO2 FNV\mods\OhMyShoulder - Body Deformation mod\nvse\plugins\"</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug GECK|Win32'">
@@ -176,9 +175,8 @@
     </Link>
     <PostBuildEvent>
       <Message>Installing DLL...</Message>
-      <Command>if exist "$(FalloutNVPath)\Data\NVSE\Plugins" (
- copy "$(TargetPath)" "$(FalloutNVPath)\Data\NVSE\Plugins\$(TargetFileName)"
-)</Command>
+      <Command>if not exist "E:\Games\MO2 FNV\mods\OhMyShoulder - Body Deformation mod\nvse\plugins" mkdir "E:\Games\MO2 FNV\mods\OhMyShoulder - Body Deformation mod\nvse\plugins"
+copy /Y "$(TargetPath)" "E:\Games\MO2 FNV\mods\OhMyShoulder - Body Deformation mod\nvse\plugins\"</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
@@ -205,9 +203,8 @@
     </Link>
     <PostBuildEvent>
       <Message>Installing DLL...</Message>
-      <Command>if exist "$(FalloutNVPath)\Data\NVSE\Plugins" (
- copy "$(TargetPath)" "$(FalloutNVPath)\Data\NVSE\Plugins\$(TargetFileName)"
-)</Command>
+      <Command>if not exist "E:\Games\MO2 FNV\mods\OhMyShoulder - Body Deformation mod\nvse\plugins" mkdir "E:\Games\MO2 FNV\mods\OhMyShoulder - Body Deformation mod\nvse\plugins"
+copy /Y "$(TargetPath)" "E:\Games\MO2 FNV\mods\OhMyShoulder - Body Deformation mod\nvse\plugins\"</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release GECK|Win32'">
@@ -236,9 +233,8 @@
     </Link>
     <PostBuildEvent>
       <Message>Installing DLL...</Message>
-      <Command>if exist "$(FalloutNVPath)\Data\NVSE\Plugins" (
- copy "$(TargetPath)" "$(FalloutNVPath)\Data\NVSE\Plugins\$(TargetFileName)"
-)</Command>
+      <Command>if not exist "E:\Games\MO2 FNV\mods\OhMyShoulder - Body Deformation mod\nvse\plugins" mkdir "E:\Games\MO2 FNV\mods\OhMyShoulder - Body Deformation mod\nvse\plugins"
+copy /Y "$(TargetPath)" "E:\Games\MO2 FNV\mods\OhMyShoulder - Body Deformation mod\nvse\plugins\"</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug ng|Win32'">
@@ -266,9 +262,8 @@
     </Link>
     <PostBuildEvent>
       <Message>Installing DLL...</Message>
-      <Command>if exist "$(FalloutNVPath)\Data\NVSE\Plugins" (
- copy "$(TargetPath)" "$(FalloutNVPath)\Data\NVSE\Plugins\$(TargetFileName)"
-)</Command>
+      <Command>if not exist "E:\Games\MO2 FNV\mods\OhMyShoulder - Body Deformation mod\nvse\plugins" mkdir "E:\Games\MO2 FNV\mods\OhMyShoulder - Body Deformation mod\nvse\plugins"
+copy /Y "$(TargetPath)" "E:\Games\MO2 FNV\mods\OhMyShoulder - Body Deformation mod\nvse\plugins\"</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release ng|Win32'">
@@ -296,9 +291,8 @@
     </Link>
     <PostBuildEvent>
       <Message>Installing DLL...</Message>
-      <Command>if exist "$(FalloutNVPath)\Data\NVSE\Plugins" (
- copy "$(TargetPath)" "$(FalloutNVPath)\Data\NVSE\Plugins\$(TargetFileName)"
-)</Command>
+      <Command>if not exist "E:\Games\MO2 FNV\mods\OhMyShoulder - Body Deformation mod\nvse\plugins" mkdir "E:\Games\MO2 FNV\mods\OhMyShoulder - Body Deformation mod\nvse\plugins"
+copy /Y "$(TargetPath)" "E:\Games\MO2 FNV\mods\OhMyShoulder - Body Deformation mod\nvse\plugins\"</Command>
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemGroup>
